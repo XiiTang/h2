@@ -214,3 +214,26 @@ Upstream passes the default length decoder EOF error through and makes BrokenPip
 The rule is that a reliable stream ending before required input completes reports a receive cut. The check point is src/codec/framed_read.rs and proto/streams::recv_eof. Boundless converts its typed native evidence through network::failure and keeps existing answer and end selection. The regression is protocols::grpc::tests::goaway::unfinished_h2_stream_and_frame_keep_the_receive_cut. These tests are run with the Boundless integration change for #836.
 
 Upstream submission is deferred under the owner's no-GitHub-writes instruction for this batch.
+
+### Public API and upstream comparison
+
+The public h2 Error/get_io surface cannot distinguish the synthetic BrokenPipe
+from actual receive EOF from the BrokenPipe produced by connection Drop. It also
+has no frame/CONTINUATION completion state; the default length decoder's residual
+EOF is generic Other. Relabelling either public kind would also relabel local
+abandonment or unrelated I/O. A transport wrapper that turns every zero read into
+an error would change normal idle EOF, rather than let the engine finish buffered
+frames and completed streams. The framing engine therefore supplies only the
+missing typed receive fact; Boundless still chooses its registry code and scope.
+
+Current upstream src/proto/streams/state.rs still constructs BrokenPipe in
+recv_eof, and codec/framed_read.rs still owns the private partial-header state.
+This patch changes actual read EOF and residual framing EOF, keeps the local Drop
+branch's BrokenPipe, and leaves frame/HPACK errors, limits, GOAWAY, RST_STREAM and
+completed END_STREAM results alone.
+
+Regression evidence: at 20353f03b9ad060f9fa362cbba2176edd7a67855 on macOS arm64,
+client_request::connection_close_notifies_response_future and
+client_request::connection_close_notifies_client_poll_ready passed, as did
+Boundless protocols::grpc::tests::goaway::unfinished_h2_stream_and_frame_keep_the_receive_cut.
+6075fc93f629f760d19a9fac88b0acaf4775ffed only restored import ordering.
