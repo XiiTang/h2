@@ -206,3 +206,11 @@ Regression evidence on macOS arm64, Rust 1.98.1, through build-slot:
 - Strict `cargo clippy -p h2 -p h2-tests --lib --tests --locked -- -D warnings`: exit 101, the same eight baseline diagnostics in hpack/table, streams/prioritize/recv/store/stream and frame/headers recorded above. Those files are unchanged by D8; no unrelated repair or waiver.
 
 Boundless selects this source backing with its unchanged hyper dispatch/readiness pin; its targeted real body/readiness and proxy TLS effects use those Git pins. The native patch introduces no timer, close, retry, cancellation or transport-custody action. Pre-landing lanes remain the landing owner's gate.
+
+## Typed receive EOF for unfinished input
+
+Upstream passes the default length decoder EOF error through and makes BrokenPipe for unfinished streams after both socket EOF and local Drop. The patch identifies residual frame/CONTINUATION EOF at the codec, and uses UnexpectedEof only on the actual reader EOF branch. Local Drop retains BrokenPipe. Frame limits, HPACK validation, completed streams, remote resets and GOAWAY retain their existing paths.
+
+The rule is that a reliable stream ending before required input completes reports a receive cut. The check point is src/codec/framed_read.rs and proto/streams::recv_eof. Boundless converts its typed native evidence through network::failure and keeps existing answer and end selection. The regression is protocols::grpc::tests::goaway::unfinished_h2_stream_and_frame_keep_the_receive_cut. These tests are run with the Boundless integration change for #836.
+
+Upstream submission is deferred under the owner's no-GitHub-writes instruction for this batch.

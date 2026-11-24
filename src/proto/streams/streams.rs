@@ -935,11 +935,20 @@ impl Inner {
         let mut send_buffer = send_buffer.inner.lock().unwrap();
         let send_buffer = &mut *send_buffer;
 
+        let kind = if clear_pending_accept {
+            io::ErrorKind::BrokenPipe
+        } else {
+            io::ErrorKind::UnexpectedEof
+        };
         if actions.conn_error.is_none() {
             actions.conn_error = Some(
                 io::Error::new(
-                    io::ErrorKind::BrokenPipe,
-                    "connection closed because of a broken pipe",
+                    kind,
+                    if clear_pending_accept {
+                        "connection closed because of a broken pipe"
+                    } else {
+                        "connection input ended"
+                    },
                 )
                 .into(),
             );
@@ -949,7 +958,7 @@ impl Inner {
 
         self.store.for_each(|stream| {
             counts.transition(stream, |counts, stream| {
-                actions.recv.recv_eof(stream);
+                actions.recv.recv_eof(stream, kind);
 
                 // This handles resetting send state associated with the
                 // stream

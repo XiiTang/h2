@@ -306,15 +306,19 @@ impl State {
         }
     }
 
-    pub fn recv_eof(&mut self) {
+    pub fn recv_eof(&mut self, kind: io::ErrorKind) {
         match self.inner {
             Closed(..) => {}
             ref state => {
                 tracing::trace!("recv_eof; state={:?}", state);
                 self.inner = Closed(Cause::Error(
                     io::Error::new(
-                        io::ErrorKind::BrokenPipe,
-                        "stream closed because of a broken pipe",
+                        kind,
+                        if kind == io::ErrorKind::UnexpectedEof {
+                            "stream input ended"
+                        } else {
+                            "stream closed because of a broken pipe"
+                        },
                     )
                     .into(),
                 ));

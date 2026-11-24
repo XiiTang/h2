@@ -16,14 +16,52 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 use tokio::io::AsyncRead;
 use tokio_util::codec::FramedRead as InnerFramedRead;
-use tokio_util::codec::{LengthDelimitedCodec, LengthDelimitedCodecError};
+use tokio_util::codec::{Decoder, LengthDelimitedCodec, LengthDelimitedCodecError};
+
+#[derive(Debug)]
+struct ReceiveCodec {
+    inner: LengthDelimitedCodec,
+    incomplete: bool,
+}
+
+impl ReceiveCodec {
+    fn set_max_frame_length(&mut self, maximum: usize) {
+        self.inner.set_max_frame_length(maximum);
+    }
+
+    fn max_frame_length(&self) -> usize {
+        self.inner.max_frame_length()
+    }
+}
+
+impl Decoder for ReceiveCodec {
+    type Item = BytesMut;
+    type Error = io::Error;
+
+    fn decode(&mut self, bytes: &mut BytesMut) -> io::Result<Option<BytesMut>> {
+        self.incomplete |= !bytes.is_empty();
+        let frame = self.inner.decode(bytes)?;
+        if frame.is_some() {
+            self.incomplete = false;
+        }
+        Ok(frame)
+    }
+
+    fn decode_eof(&mut self, bytes: &mut BytesMut) -> io::Result<Option<BytesMut>> {
+        match self.decode(bytes)? {
+            Some(frame) => Ok(Some(frame)),
+            None if self.incomplete => Err(io::ErrorKind::UnexpectedEof.into()),
+            None => Ok(None),
+        }
+    }
+}
 
 // 16 MB "sane default" taken from golang http2
 const DEFAULT_SETTINGS_MAX_HEADER_LIST_SIZE: usize = 16 << 20;
 
 #[derive(Debug)]
 pub struct FramedRead<T> {
-    inner: InnerFramedRead<T, LengthDelimitedCodec>,
+    inner: InnerFramedRead<T, ReceiveCodec>,
 
     // hpack decoder state
     hpack: hpack::Decoder,
@@ -59,7 +97,10 @@ impl<T> FramedRead<T> {
         let max_continuation_frames =
             calc_max_continuation_frames(max_header_list_size, inner.decoder().max_frame_length());
         FramedRead {
-            inner,
+            inner: inner.map_decoder(|inner| ReceiveCodec {
+                inner,
+                incomplete: false,
+            }),
             hpack: hpack::Decoder::new(DEFAULT_SETTINGS_HEADER_TABLE_SIZE),
             max_header_list_size,
             max_continuation_frames,
@@ -397,6 +438,11 @@ where
             let bytes = match ready!(Pin::new(&mut self.inner).poll_next(cx)) {
                 Some(Ok(bytes)) => bytes,
                 Some(Err(e)) => return Poll::Ready(Some(Err(map_err(e)))),
+                None if self.partial.is_some() => {
+                    return Poll::Ready(Some(Err(
+                        io::Error::from(io::ErrorKind::UnexpectedEof).into()
+                    )));
+                }
                 None => return Poll::Ready(None),
             };
 
