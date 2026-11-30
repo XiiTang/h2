@@ -237,3 +237,29 @@ client_request::connection_close_notifies_response_future and
 client_request::connection_close_notifies_client_poll_ready passed, as did
 Boundless protocols::grpc::tests::goaway::unfinished_h2_stream_and_frame_keep_the_receive_cut.
 6075fc93f629f760d19a9fac88b0acaf4775ffed only restored import ordering.
+
+## Direct client receive and submission limits
+
+A final-head-only client can accumulate arbitrarily many informational
+responses while it waits to take the final head. A consumer can also
+submit more requests than it can track once the peer permits more streams.
+The optional client builder setting drops validated informational responses
+at `Recv::recv_headers` after HPACK, stream and header-list checks.
+Upstream keeps those responses for `poll_informational`. That remains the
+default, and final headers and trailers follow their existing queues.
+
+`client::SubmissionSlot` carries the owner's Tokio semaphore permit from a
+request extension into the native stream. Refused sends dispose of the
+extension or the Stream entry. `Counts::transition_after` releases the slot
+after the send queue drains or is discarded and the last stream reference
+drops. The same transition runs on reset and connection EOF. Upstream can
+retain the remaining reset tombstone until expiry. It continues to govern
+peer SETTINGS and stream scheduling. `GoAwayCapture::wait` wakes admission
+waiters at the first accepted frame, while the counted streams can drain.
+
+The fork tests exercise opt-in discard before the caller takes the final
+head, final headers and trailers after sibling progress, default interim
+delivery, and slot release after refusal, completion and reset. Pool run
+`rt-63a65333ac9e480aa9d6d81b8b95f96d` on Windows at `cc40a6e` passed
+671 focused and existing h2 tests. Strict Clippy reported the same seven
+diagnostics on the candidate and `3b61b91`.
