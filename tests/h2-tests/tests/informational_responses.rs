@@ -545,11 +545,12 @@ async fn submission_slot_follows_stream_handles_and_reset_retirement() {
     let client = async move {
         let (mut client, connection) = client::handshake(io).await.unwrap();
         let semaphore = Arc::new(Semaphore::new(2));
-        let request = |uri| {
+        let request_slots = semaphore.clone();
+        let request = move |uri| {
             Request::get(uri)
                 .version(http::Version::HTTP_2)
                 .extension(client::SubmissionSlot(Arc::new(
-                    semaphore.clone().try_acquire_owned().unwrap(),
+                    request_slots.clone().try_acquire_owned().unwrap(),
                 )))
                 .body(())
                 .unwrap()
