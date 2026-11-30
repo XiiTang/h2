@@ -270,6 +270,9 @@ where
         use http::Method;
 
         let protocol = request.extensions_mut().remove::<Protocol>();
+        let submission_slot = request
+            .extensions_mut()
+            .remove::<crate::client::SubmissionSlot>();
 
         // Clear before taking lock, incase extensions contain a StreamRef.
         request.extensions_mut().clear();
@@ -313,6 +316,7 @@ where
             me.actions.recv.init_window_sz(),
         );
 
+        stream.submission_slot = submission_slot;
         if *request.method() == Method::HEAD {
             stream.content_length = ContentLength::Head;
         }

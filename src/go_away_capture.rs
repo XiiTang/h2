@@ -30,12 +30,21 @@ impl ReceivedGoAway {
 #[derive(Clone, Debug, Default)]
 pub struct GoAwayCapture {
     received: Arc<Mutex<Option<ReceivedGoAway>>>,
+    changed: Arc<tokio::sync::Notify>,
 }
 impl GoAwayCapture {
     /// The first accepted peer GOAWAY, if one has been received.
     pub fn received(&self) -> Option<ReceivedGoAway> {
         self.received.lock().unwrap().clone()
     }
+    /// Waits for the first accepted peer GOAWAY.
+    pub async fn wait(&self) {
+        let changed = self.changed.notified();
+        if self.received().is_none() {
+            changed.await;
+        }
+    }
+
     pub(crate) fn retain(&self, frame: &frame::GoAway) {
         let mut received = self.received.lock().unwrap();
         if received.is_none() {
@@ -44,6 +53,7 @@ impl GoAwayCapture {
                 reason: frame.reason(),
                 debug_data: frame.debug_data().clone(),
             });
+            self.changed.notify_waiters();
         }
     }
 }

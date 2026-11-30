@@ -302,6 +302,11 @@ impl Counts {
             }
         }
 
+        // A reset tombstone may outlive the drained stream and its handles.
+        if stream.is_closed() && stream.ref_count == 0 {
+            stream.submission_slot = None;
+        }
+
         // Release the stream if it requires releasing
         if stream.is_released() {
             stream.remove();
@@ -372,6 +377,7 @@ mod tests {
                 remote_max_initiated: None,
                 local_max_error_reset_streams: None,
                 data_frame_budget: DEFAULT_DATA_FRAME_BUDGET,
+                discard_informational_responses: false,
             },
         )
     }

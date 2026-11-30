@@ -57,6 +57,8 @@ pub(super) struct Recv {
     /// If push promises are allowed to be received.
     is_push_enabled: bool,
 
+    discard_informational_responses: bool,
+
     /// If extended connect protocol is enabled.
     is_extended_connect_protocol_enabled: bool,
 }
@@ -113,6 +115,7 @@ impl Recv {
             buffer: Buffer::new(),
             refused: None,
             is_push_enabled: config.local_push_enabled,
+            discard_informational_responses: config.discard_informational_responses,
             is_extended_connect_protocol_enabled: config.extended_connect_protocol_enabled,
         }
     }
@@ -274,7 +277,7 @@ impl Recv {
                 // corresponding headers frame pushed to `stream.pending_recv`.
                 self.pending_accept.push(stream);
             }
-        } else {
+        } else if !self.discard_informational_responses {
             // This is an informational response (1xx status code)
             // Convert to response and store it for polling
             let message = counts
@@ -1335,6 +1338,7 @@ mod tests {
             remote_max_initiated: None,
             local_max_error_reset_streams: None,
             data_frame_budget: DEFAULT_DATA_FRAME_BUDGET,
+            discard_informational_responses: false,
         };
         let mut recv = Recv::new(peer::Dyn::Server, &config);
         let mut store = Store::new();

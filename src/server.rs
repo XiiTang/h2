@@ -1534,6 +1534,7 @@ where
                                 .builder
                                 .local_max_error_reset_streams,
                             settings: self.builder.settings.clone(),
+                            discard_informational_responses: false,
                             data_frame_budget: self
                                 .builder
                                 .data_frame_budget

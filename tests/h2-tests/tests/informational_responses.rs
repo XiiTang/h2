@@ -459,3 +459,61 @@ async fn informational_responses_with_body_streaming() {
 
     join(client, srv).await;
 }
+
+#[tokio::test]
+async fn discards_informational_responses_before_the_application_takes_the_head() {
+    let (io, mut peer) = mock::new();
+    let server = async move {
+        peer.assert_client_handshake().await;
+        for id in [1, 3] {
+            peer.recv_frame(
+                frames::headers(id)
+                    .request("GET", "https://example.com/")
+                    .eos(),
+            )
+            .await;
+        }
+        for _ in 0..32 {
+            peer.send_frame(
+                frames::headers(1)
+                    .response(StatusCode::EARLY_HINTS)
+                    .field("link", "</style.css>; rel=preload"),
+            )
+            .await;
+        }
+        peer.send_frame(frames::headers(1).response(StatusCode::OK))
+            .await;
+        peer.send_frame(frames::headers(1).field("x-result", "final").eos())
+            .await;
+        peer.send_frame(frames::headers(3).response(StatusCode::OK).eos())
+            .await;
+    };
+    let client = async move {
+        let (client, connection) = client::Builder::new()
+            .discard_informational_responses(true)
+            .handshake::<_, Bytes>(io)
+            .await
+            .unwrap();
+        let request = || Request::get("https://example.com/").body(()).unwrap();
+        let mut client = client.ready().await.unwrap();
+        let (mut first, _) = client.send_request(request(), true).unwrap();
+        let (sibling, _) = client.send_request(request(), true).unwrap();
+        join(
+            async {
+                connection.await.unwrap();
+            },
+            async move {
+                assert_eq!(sibling.await.unwrap().status(), StatusCode::OK);
+                assert!(poll_fn(|cx| first.poll_informational(cx)).await.is_none());
+                let response = first.await.unwrap();
+                assert_eq!(response.status(), StatusCode::OK);
+                assert_eq!(
+                    response.into_body().trailers().await.unwrap().unwrap()["x-result"],
+                    "final"
+                );
+            },
+        )
+        .await;
+    };
+    join(server, client).await;
+}

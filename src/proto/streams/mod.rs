@@ -84,6 +84,7 @@ pub struct Config {
     ///
     /// Default 25600 bytes
     pub data_frame_budget: usize,
+    pub discard_informational_responses: bool,
 }
 
 trait DebugStructExt<'a, 'b> {
