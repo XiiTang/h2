@@ -258,6 +258,12 @@ gRPC enables the option in `grpc::endpoints::establish`. The
 regression parks the waiter before the peer sends the terminal head, observes
 the stream error, and completes a sibling on the same connection.
 
+The regression failed on `e6f0670` at the missing wake. The Linux pool
+run `rt-ba0a66ae5cc944fc953efe30577a5b66` passed all 672 selected h2
+tests at `e705057`. Linux run `rt-105c9bc96bb4419388819333c42b444f`
+confirmed the old-pin failure and passed all 545 selected tests at
+`b41e378`, using the h2 fixture's existing wake-gated poll helper.
+
 `client::SubmissionSlot` carries the owner's Tokio semaphore permit from a
 request extension into the native stream. Refused sends dispose of the
 extension or the Stream entry. `Counts::transition_after` releases the slot
