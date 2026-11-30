@@ -517,3 +517,77 @@ async fn discards_informational_responses_before_the_application_takes_the_head(
     };
     join(server, client).await;
 }
+
+#[tokio::test]
+async fn submission_slot_follows_stream_handles_and_reset_retirement() {
+    use std::sync::Arc;
+    use tokio::sync::{oneshot, Semaphore};
+
+    let (io, mut peer) = mock::new();
+    let (released, release) = oneshot::channel();
+    let server = async move {
+        peer.assert_client_handshake().await;
+        for id in [1, 3] {
+            peer.recv_frame(
+                frames::headers(id)
+                    .request("GET", "https://example.com/")
+                    .eos(),
+            )
+            .await;
+        }
+        peer.send_frame(frames::headers(1).response(StatusCode::OK))
+            .await;
+        peer.recv_frame(frames::reset(1).cancel()).await;
+        peer.send_frame(frames::headers(3).response(StatusCode::OK).eos())
+            .await;
+        release.await.unwrap();
+    };
+    let client = async move {
+        let (mut client, connection) = client::handshake(io).await.unwrap();
+        let semaphore = Arc::new(Semaphore::new(2));
+        let request = |uri| {
+            Request::get(uri)
+                .version(http::Version::HTTP_2)
+                .extension(client::SubmissionSlot(Arc::new(
+                    semaphore.clone().try_acquire_owned().unwrap(),
+                )))
+                .body(())
+                .unwrap()
+        };
+
+        let (first, tx) = client
+            .send_request(request("https://example.com/"), true)
+            .unwrap();
+        let (sibling, sibling_tx) = client
+            .send_request(request("https://example.com/"), true)
+            .unwrap();
+        assert_eq!(semaphore.available_permits(), 0);
+
+        join(
+            async {
+                connection.await.unwrap();
+            },
+            async move {
+                let response = first.await.unwrap();
+                drop(tx);
+                assert_eq!(semaphore.available_permits(), 0);
+                drop(response);
+                let response = sibling.await.unwrap();
+                assert_eq!(
+                    semaphore.available_permits(),
+                    1,
+                    "a reset tombstone holds no slot"
+                );
+                drop((sibling_tx, response));
+                assert_eq!(semaphore.available_permits(), 2);
+                let refused = client.send_request(request("/"), true);
+                assert!(refused.is_err());
+                assert_eq!(semaphore.available_permits(), 2);
+                released.send(()).unwrap();
+                drop(client);
+            },
+        )
+        .await;
+    };
+    join(server, client).await;
+}
