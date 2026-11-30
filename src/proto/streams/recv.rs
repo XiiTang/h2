@@ -244,6 +244,7 @@ impl Recv {
         }
 
         let stream_id = frame.stream_id();
+        let end_stream = frame.is_end_stream();
         let (pseudo, fields) = frame.into_parts();
 
         if pseudo.protocol.is_some()
@@ -291,6 +292,10 @@ impl Recv {
             stream
                 .pending_recv
                 .push_back(&mut self.buffer, Event::InformationalHeaders(message));
+            stream.notify_recv();
+        } else if end_stream {
+            // recv_open closed the receive side. Let poll_response report
+            // the missing final head even though there is no queued event.
             stream.notify_recv();
         }
 

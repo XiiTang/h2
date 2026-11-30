@@ -248,6 +248,16 @@ at `Recv::recv_headers` after HPACK, stream and header-list checks.
 Upstream keeps those responses for `poll_informational`. That remains the
 default, and final headers and trailers follow their existing queues.
 
+An informational head with END_STREAM closes the receive side before the
+queue decision. Upstream h2 0.4.19 and 0.4.21 notify the receiver when they
+enqueue that head. A parked `poll_response` skips the event and reports
+a stream-scoped `PROTOCOL_ERROR` for the missing final head. The opt-in
+discard branch preserves that wake without retaining the event. Boundless
+gRPC enables the option in `grpc::endpoints::establish`. The
+`discarding_terminal_informational_headers_wakes_the_response_waiter`
+regression parks the waiter before the peer sends the terminal head, observes
+the stream error, and completes a sibling on the same connection.
+
 `client::SubmissionSlot` carries the owner's Tokio semaphore permit from a
 request extension into the native stream. Refused sends dispose of the
 extension or the Stream entry. `Counts::transition_after` releases the slot
