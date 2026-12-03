@@ -1299,11 +1299,12 @@ async fn recv_end_stream_survives_go_away() {
         let (response, mut send_stream) = client.send_request(request, false).unwrap();
 
         // Process the GOAWAY before polling the response future.
-        let reason = conn
+        let error = conn
             .drive(poll_fn(move |cx| send_stream.poll_reset(cx)))
             .await
-            .unwrap();
-        assert_eq!(reason, Reason::INTERNAL_ERROR);
+            .expect_err("a peer GOAWAY retains the received frame");
+        assert_eq!(error.reason(), Some(Reason::INTERNAL_ERROR));
+        assert_eq!(error.last_stream_id().map(u32::from), Some(0));
 
         let response = response.await.unwrap();
         assert!(response.body().is_end_stream());

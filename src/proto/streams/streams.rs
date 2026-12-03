@@ -1808,7 +1808,7 @@ impl Actions {
         counts: &mut Counts,
         res: Result<(), Error>,
     ) -> Result<(), Error> {
-        if matches!(res, Err(Error::Reset(..))) {
+        if matches!(res, Err(Error::Reset(..) | Error::HeaderListTooLarge(_))) {
             let mut send_buffer = send_buffer.inner.lock().unwrap();
             self.reset_on_recv_stream_err(&mut send_buffer, stream, counts, res)
         } else {
