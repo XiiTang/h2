@@ -1529,6 +1529,7 @@ where
                     let connection = proto::Connection::new(
                         codec,
                         Config {
+                            received_go_away: None,
                             next_stream_id: 2.into(),
                             // Server does not need to locally initiate any streams
                             initial_max_send_streams: 0,
@@ -1541,6 +1542,7 @@ where
                                 .local_max_error_reset_streams,
                             settings: self.builder.settings.clone(),
                             data_frame_budget: self.builder.data_frame_budget,
+                            discard_informational_responses: false,
                         },
                     );
 

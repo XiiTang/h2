@@ -3,7 +3,7 @@ use futures::stream::FuturesUnordered;
 use futures::StreamExt;
 use h2_support::prelude::*;
 use std::pin::Pin;
-use std::task::Context;
+use std::task::{Context, Poll};
 use std::{io, panic};
 
 #[tokio::test]
@@ -702,7 +702,10 @@ async fn connection_close_notifies_response_future() {
                 .0
                 .await;
             let err = res.expect_err("response");
-            assert_eq!(err.to_string(), "stream closed because of a broken pipe");
+            assert_eq!(
+                err.get_io().unwrap().kind(),
+                std::io::ErrorKind::UnexpectedEof
+            );
         };
         join(async move { conn.await.expect("conn") }, req).await;
     };
@@ -741,7 +744,10 @@ async fn connection_close_notifies_client_poll_ready() {
                 .0
                 .await;
             let err = res.expect_err("response");
-            assert_eq!(err.to_string(), "stream closed because of a broken pipe");
+            assert_eq!(
+                err.get_io().unwrap().kind(),
+                std::io::ErrorKind::UnexpectedEof
+            );
         };
 
         conn.drive(req).await;
@@ -750,8 +756,8 @@ async fn connection_close_notifies_client_poll_ready() {
             .await
             .expect_err("poll_ready");
         assert_eq!(
-            err.to_string(),
-            "connection closed because of a broken pipe"
+            err.get_io().unwrap().kind(),
+            std::io::ErrorKind::UnexpectedEof
         );
     };
 
@@ -1764,6 +1770,68 @@ async fn extended_connect_request() {
 }
 
 #[tokio::test]
+async fn received_go_away_facts_reach_stream_and_connection_errors() {
+    h2_support::trace_init!();
+    let (io, mut srv) = mock::new();
+    let (close_tx, close_rx) = tokio::sync::oneshot::channel::<()>();
+
+    let srv = async move {
+        let settings = srv.assert_client_handshake().await;
+        assert_default_settings!(settings);
+        srv.recv_frame(
+            frames::headers(1)
+                .request("GET", "https://example.com/")
+                .eos(),
+        )
+        .await;
+        srv.recv_frame(
+            frames::headers(3)
+                .request("GET", "https://example.com/")
+                .eos(),
+        )
+        .await;
+        srv.send_frame(frames::go_away(1).calm().data("too_many_pings"))
+            .await;
+        // Dropping the server then closes the connection with stream 1 open.
+        close_rx.await.unwrap();
+    };
+
+    fn assert_facts(err: &h2::Error) {
+        assert!(err.is_go_away() && err.is_remote(), "{:?}", err);
+        assert_eq!(err.reason(), Some(Reason::ENHANCE_YOUR_CALM));
+        assert_eq!(err.last_stream_id().map(u32::from), Some(1));
+        assert_eq!(
+            err.debug_data().map(|data| &data[..]),
+            Some(&b"too_many_pings"[..])
+        );
+    }
+
+    let h2 = async move {
+        let (mut client, mut h2) = client::handshake(io).await.unwrap();
+        let request = || {
+            Request::builder()
+                .uri("https://example.com/")
+                .body(())
+                .unwrap()
+        };
+        let (response1, _) = client.send_request(request(), true).unwrap();
+        let (response3, _) = client.send_request(request(), true).unwrap();
+
+        // Stream 3 is above the GOAWAY's last stream id.
+        let err = h2.drive(response3).await.unwrap_err();
+        assert_facts(&err);
+
+        // The connection ends with the same GOAWAY.
+        drop(client);
+        close_tx.send(()).unwrap();
+        let (conn, _) = join(h2, response1).await;
+        assert_facts(&conn.unwrap_err());
+    };
+
+    join(srv, h2).await;
+}
+
+#[tokio::test]
 async fn rogue_server_odd_headers() {
     h2_support::trace_init!();
     let (io, mut srv) = mock::new();
@@ -2285,4 +2353,341 @@ async fn frame_on_pending_open_stream_is_conn_error() {
 
         join(srv, client).await;
     }
+}
+
+#[tokio::test]
+async fn received_go_away_facts_reach_new_requests_and_poll_ready() {
+    h2_support::trace_init!();
+    let (io, mut srv) = mock::new();
+    let (close_tx, close_rx) = tokio::sync::oneshot::channel::<()>();
+
+    let srv = async move {
+        let settings = srv.assert_client_handshake().await;
+        assert_default_settings!(settings);
+        srv.recv_frame(
+            frames::headers(1)
+                .request("GET", "https://example.com/")
+                .eos(),
+        )
+        .await;
+        srv.recv_frame(
+            frames::headers(3)
+                .request("GET", "https://example.com/")
+                .eos(),
+        )
+        .await;
+        srv.send_frame(frames::go_away(1).calm().data("too_many_pings"))
+            .await;
+        // Dropping the server then closes the connection with stream 1 open.
+        close_rx.await.unwrap();
+    };
+
+    fn assert_facts(err: &h2::Error) {
+        assert!(err.is_go_away() && err.is_remote(), "{:?}", err);
+        assert_eq!(err.reason(), Some(Reason::ENHANCE_YOUR_CALM));
+        assert_eq!(err.last_stream_id().map(u32::from), Some(1));
+        assert_eq!(
+            err.debug_data().map(|data| &data[..]),
+            Some(&b"too_many_pings"[..])
+        );
+    }
+
+    let h2 = async move {
+        let (mut client, mut h2) = client::handshake(io).await.unwrap();
+        let request = || {
+            Request::builder()
+                .uri("https://example.com/")
+                .body(())
+                .unwrap()
+        };
+        let (response1, _) = client.send_request(request(), true).unwrap();
+        let (response3, _) = client.send_request(request(), true).unwrap();
+
+        // Stream 3 is above the GOAWAY's last stream id.
+        let err = h2.drive(response3).await.unwrap_err();
+        assert_facts(&err);
+
+        assert_facts(&client.send_request(request(), true).unwrap_err());
+        assert_facts(&poll_fn(|cx| client.poll_ready(cx)).await.unwrap_err());
+        // The connection ends with the same GOAWAY.
+        drop(client);
+        close_tx.send(()).unwrap();
+        let (conn, _) = join(h2, response1).await;
+        assert_facts(&conn.unwrap_err());
+    };
+
+    join(srv, h2).await;
+}
+
+#[tokio::test]
+async fn received_graceful_go_away_facts_reach_new_requests() {
+    h2_support::trace_init!();
+    let (io, mut srv) = mock::new();
+    let (close_tx, close_rx) = tokio::sync::oneshot::channel::<()>();
+
+    let srv = async move {
+        let settings = srv.assert_client_handshake().await;
+        assert_default_settings!(settings);
+        srv.recv_frame(
+            frames::headers(1)
+                .request("GET", "https://example.com/")
+                .eos(),
+        )
+        .await;
+        srv.recv_frame(
+            frames::headers(3)
+                .request("GET", "https://example.com/")
+                .eos(),
+        )
+        .await;
+        srv.send_frame(frames::go_away(1).data("too_many_pings"))
+            .await;
+        // Dropping the server then closes the connection with stream 1 open.
+        close_rx.await.unwrap();
+    };
+
+    fn assert_facts(err: &h2::Error) {
+        assert!(err.is_go_away() && err.is_remote(), "{:?}", err);
+        assert_eq!(err.reason(), Some(Reason::NO_ERROR));
+        assert_eq!(err.last_stream_id().map(u32::from), Some(1));
+        assert_eq!(
+            err.debug_data().map(|data| &data[..]),
+            Some(&b"too_many_pings"[..])
+        );
+    }
+
+    let h2 = async move {
+        let (mut client, mut h2) = client::handshake(io).await.unwrap();
+        let request = || {
+            Request::builder()
+                .uri("https://example.com/")
+                .body(())
+                .unwrap()
+        };
+        let (response1, _) = client.send_request(request(), true).unwrap();
+        let (response3, _) = client.send_request(request(), true).unwrap();
+
+        // Stream 3 is above the GOAWAY's last stream id.
+        let err = h2.drive(response3).await.unwrap_err();
+        assert_facts(&err);
+
+        assert_facts(&client.send_request(request(), true).unwrap_err());
+        assert_facts(&poll_fn(|cx| client.poll_ready(cx)).await.unwrap_err());
+        // The connection ends with the same GOAWAY.
+        drop(client);
+        close_tx.send(()).unwrap();
+        let (conn, _) = join(h2, response1).await;
+        assert!(conn.is_ok(), "upstream clean connection result changed");
+    };
+
+    join(srv, h2).await;
+}
+
+#[tokio::test]
+async fn received_go_away_facts_reach_poll_reset() {
+    h2_support::trace_init!();
+    let (io, mut peer) = mock::new();
+    let (mut client, mut conn) = client::handshake(io).await.unwrap();
+    conn.drive(peer.assert_client_handshake()).await;
+    let request = || {
+        Request::builder()
+            .method(Method::POST)
+            .uri("https://example.com/")
+            .body(())
+            .unwrap()
+    };
+    let (_response1, _stream1) = client.send_request(request(), false).unwrap();
+    let (response3, mut stream3) = client.send_request(request(), false).unwrap();
+    for id in [1, 3] {
+        conn.drive(peer.recv_frame(frames::headers(id).request("POST", "https://example.com/")))
+            .await;
+    }
+    peer.send_frame(
+        frames::go_away(1)
+            .calm()
+            .data(Bytes::from_static(b"\x00\xffexact-goaway-data")),
+    )
+    .await;
+
+    fn assert_facts(err: &h2::Error) {
+        assert!(err.is_go_away() && err.is_remote(), "{:?}", err);
+        assert_eq!(err.reason(), Some(Reason::ENHANCE_YOUR_CALM));
+        assert_eq!(err.last_stream_id().map(u32::from), Some(1));
+        assert_eq!(
+            err.debug_data().map(|data| &data[..]),
+            Some(&b"\x00\xffexact-goaway-data"[..])
+        );
+    }
+
+    // Stream 3 is above the GOAWAY's last stream id.
+    assert_facts(&conn.drive(response3).await.unwrap_err());
+    let result = poll_fn(|cx| stream3.poll_reset(cx)).await;
+    match result {
+        Err(ref err) => assert_facts(err),
+        Ok(reason) => panic!("poll_reset erased the GOAWAY's facts: Ok({:?})", reason),
+    }
+}
+
+#[tokio::test]
+async fn graceful_goaway_capture_survives_successful_drain() {
+    h2_support::trace_init!();
+    let (io, mut peer) = mock::new();
+    let capture = h2::GoAwayCapture::default();
+    let (mut client, mut conn) = client::Builder::new()
+        .received_go_away(capture.clone())
+        .handshake::<_, Bytes>(io)
+        .await
+        .unwrap();
+    conn.drive(peer.assert_client_handshake()).await;
+    let request = Request::builder()
+        .uri("https://example.com/")
+        .body(())
+        .unwrap();
+    let (response, _) = client.send_request(request, true).unwrap();
+    conn.drive(
+        peer.recv_frame(
+            frames::headers(1)
+                .request("GET", "https://example.com/")
+                .eos(),
+        ),
+    )
+    .await;
+    peer.send_frame(frames::headers(1).response(200).eos())
+        .await;
+    assert_eq!(conn.drive(response).await.unwrap().status(), 200);
+    assert!(capture.received().is_none());
+    peer.send_frame(frames::go_away(1).data(Bytes::from_static(b"\x00\xffdrain")))
+        .await;
+    conn.drive(poll_fn(|cx| {
+        if capture.received().is_some() {
+            Poll::Ready(())
+        } else {
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        }
+    }))
+    .await;
+    drop(peer);
+    drop(client);
+    conn.await.unwrap();
+    let received = capture
+        .received()
+        .expect("accepted GOAWAY survives Ok drive");
+    assert_eq!(received.last_stream_id().as_u32(), 1);
+    assert_eq!(received.reason(), Reason::NO_ERROR);
+    assert_eq!(received.debug_data(), b"\x00\xffdrain");
+}
+
+#[tokio::test]
+async fn eof_does_not_fill_goaway_capture() {
+    let (io, mut peer) = mock::new();
+    let capture = h2::GoAwayCapture::default();
+    let (client, mut conn) = client::Builder::new()
+        .received_go_away(capture.clone())
+        .handshake::<_, Bytes>(io)
+        .await
+        .unwrap();
+    conn.drive(peer.assert_client_handshake()).await;
+    drop(peer);
+    drop(client);
+    conn.await.unwrap();
+    assert!(capture.received().is_none());
+}
+
+#[tokio::test]
+async fn stream_fanout_retains_the_original_typed_io_source() {
+    use std::{fmt, sync::Arc};
+    use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+    #[derive(Debug)]
+    struct Marker(Arc<()>);
+    impl fmt::Display for Marker {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("transport marker")
+        }
+    }
+    impl std::error::Error for Marker {}
+    struct Transport {
+        inner: tokio::io::DuplexStream,
+        fail: tokio::sync::oneshot::Receiver<io::Error>,
+    }
+    impl AsyncRead for Transport {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            if let Poll::Ready(Ok(error)) = std::future::Future::poll(Pin::new(&mut self.fail), cx)
+            {
+                return Poll::Ready(Err(error));
+            }
+            Pin::new(&mut self.inner).poll_read(cx, buf)
+        }
+    }
+    impl AsyncWrite for Transport {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            bytes: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Pin::new(&mut self.inner).poll_write(cx, bytes)
+        }
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.inner).poll_flush(cx)
+        }
+        fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
+    let (client_io, peer_io) = tokio::io::duplex(4096);
+    let (fail, failure) = tokio::sync::oneshot::channel();
+    let marker = Arc::new(());
+    let sent = marker.clone();
+    let peer = tokio::spawn(async move {
+        let mut server = h2::server::handshake(peer_io).await.unwrap();
+        let _request = server.accept().await.unwrap().unwrap();
+        fail.send(io::Error::new(io::ErrorKind::ConnectionReset, Marker(sent)))
+            .unwrap();
+    });
+    let (mut client, connection) = client::handshake(Transport {
+        inner: client_io,
+        fail: failure,
+    })
+    .await
+    .unwrap();
+    let driver = tokio::spawn(connection);
+    let (response, _) = client
+        .send_request(
+            Request::builder()
+                .uri("https://example.test/")
+                .body(())
+                .unwrap(),
+            true,
+        )
+        .unwrap();
+    let error = response.await.unwrap_err();
+    let retained = error.clone().into_io().unwrap();
+    assert_eq!(retained.kind(), io::ErrorKind::ConnectionReset);
+    let mut source: Option<&(dyn std::error::Error + 'static)> = Some(&retained);
+    let mut observed = None;
+    while let Some(error) = source {
+        if let Some(value) = error.downcast_ref::<Marker>() {
+            observed = Some(value.0.clone());
+            break;
+        }
+        source = error.source();
+    }
+    assert!(Arc::ptr_eq(
+        &observed.expect("typed source after native fan-out and shared extraction"),
+        &marker
+    ));
+    assert!(driver
+        .await
+        .unwrap()
+        .unwrap_err()
+        .get_io()
+        .unwrap()
+        .get_ref()
+        .unwrap()
+        .is::<Marker>());
+    peer.await.unwrap();
 }

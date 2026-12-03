@@ -77,6 +77,7 @@ pub(crate) struct OpaqueStreamRef {
 /// TODO: better name
 #[derive(Debug)]
 struct Inner {
+    received_go_away: Option<crate::GoAwayCapture>,
     /// Tracks send & recv stream concurrency.
     counts: Counts,
 
@@ -272,6 +273,9 @@ where
         use http::Method;
 
         let protocol = request.extensions_mut().remove::<Protocol>();
+        let submission_slot = request
+            .extensions_mut()
+            .remove::<crate::client::SubmissionSlot>();
 
         // Clear before taking lock, incase extensions contain a StreamRef.
         request.extensions_mut().clear();
@@ -315,6 +319,7 @@ where
             me.actions.recv.init_window_sz(),
         );
 
+        stream.submission_slot = submission_slot;
         if *request.method() == Method::HEAD {
             stream.content_length = ContentLength::Head;
         }
@@ -455,6 +460,7 @@ impl<B> DynStreams<'_, B> {
 impl Inner {
     fn new(peer: peer::Dyn, config: Config) -> Arc<Mutex<Self>> {
         Arc::new(Mutex::new(Inner {
+            received_go_away: config.received_go_away.clone(),
             counts: Counts::new(peer, &config),
             actions: Actions {
                 recv: Recv::new(peer, &config),
@@ -820,8 +826,11 @@ impl Inner {
         let last_stream_id = frame.last_stream_id();
 
         actions.send.recv_go_away(last_stream_id)?;
+        if let Some(capture) = &self.received_go_away {
+            capture.retain(frame);
+        }
 
-        let err = Error::remote_go_away(frame.debug_data().clone(), frame.reason());
+        let err = Error::remote_go_away(frame);
 
         let peer = counts.peer();
         self.store.for_each(|stream| {
@@ -952,11 +961,20 @@ impl Inner {
         let mut send_buffer = send_buffer.inner.lock().unwrap();
         let send_buffer = &mut *send_buffer;
 
+        let kind = if clear_pending_accept {
+            io::ErrorKind::BrokenPipe
+        } else {
+            io::ErrorKind::UnexpectedEof
+        };
         if actions.conn_error.is_none() {
             actions.conn_error = Some(
                 io::Error::new(
-                    io::ErrorKind::BrokenPipe,
-                    "connection closed because of a broken pipe",
+                    kind,
+                    if clear_pending_accept {
+                        "connection closed because of a broken pipe"
+                    } else {
+                        "connection input ended"
+                    },
                 )
                 .into(),
             );
@@ -966,7 +984,7 @@ impl Inner {
 
         self.store.for_each(|stream| {
             counts.transition(stream, |counts, stream| {
-                actions.recv.recv_eof(stream);
+                actions.recv.recv_eof(stream, kind);
 
                 // This handles resetting send state associated with the
                 // stream
@@ -1805,6 +1823,15 @@ impl Actions {
         counts: &mut Counts,
         res: Result<(), Error>,
     ) -> Result<(), Error> {
+        // A header block over the header list size is a library
+        // PROTOCOL_ERROR reset that keeps its cause as the stream's end.
+        let header_list_too_large = matches!(res, Err(Error::HeaderListTooLarge(_)));
+        let res = match res {
+            Err(Error::HeaderListTooLarge(stream_id)) => {
+                Err(Error::library_reset(stream_id, Reason::PROTOCOL_ERROR))
+            }
+            res => res,
+        };
         if let Err(Error::Reset(stream_id, reason, initiator)) = res {
             debug_assert_eq!(stream_id, stream.id);
 
@@ -1812,8 +1839,12 @@ impl Actions {
                 counts.inc_num_local_error_resets();
 
                 // Reset the stream.
+                let was_reset = stream.state.is_reset();
                 self.send
                     .send_reset(reason, initiator, buffer, stream, counts, &mut self.task);
+                if header_list_too_large && !was_reset {
+                    stream.state.set_header_list_too_large();
+                }
                 self.recv.enqueue_reset_expiration(stream, counts);
                 // if a RecvStream is parked, ensure it's notified
                 stream.notify_recv();

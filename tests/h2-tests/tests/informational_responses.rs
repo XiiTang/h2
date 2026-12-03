@@ -459,3 +459,200 @@ async fn informational_responses_with_body_streaming() {
 
     join(client, srv).await;
 }
+
+#[tokio::test]
+async fn discards_informational_responses_before_the_application_takes_the_head() {
+    let (io, mut peer) = mock::new();
+    let server = async move {
+        peer.assert_client_handshake().await;
+        for id in [1, 3] {
+            peer.recv_frame(
+                frames::headers(id)
+                    .request("GET", "https://example.com/")
+                    .eos(),
+            )
+            .await;
+        }
+        for _ in 0..32 {
+            peer.send_frame(
+                frames::headers(1)
+                    .response(StatusCode::EARLY_HINTS)
+                    .field("link", "</style.css>; rel=preload"),
+            )
+            .await;
+        }
+        peer.send_frame(frames::headers(1).response(StatusCode::OK))
+            .await;
+        peer.send_frame(frames::headers(1).field("x-result", "final").eos())
+            .await;
+        peer.send_frame(frames::headers(3).response(StatusCode::OK).eos())
+            .await;
+    };
+    let client = async move {
+        let (client, connection) = client::Builder::new()
+            .discard_informational_responses(true)
+            .handshake::<_, Bytes>(io)
+            .await
+            .unwrap();
+        let request = || Request::get("https://example.com/").body(()).unwrap();
+        let mut client = client.ready().await.unwrap();
+        let (mut first, _) = client.send_request(request(), true).unwrap();
+        let (sibling, _) = client.send_request(request(), true).unwrap();
+        join(
+            async {
+                connection.await.unwrap();
+            },
+            async move {
+                assert_eq!(sibling.await.unwrap().status(), StatusCode::OK);
+                assert!(poll_fn(|cx| first.poll_informational(cx)).await.is_none());
+                let response = first.await.unwrap();
+                assert_eq!(response.status(), StatusCode::OK);
+                assert_eq!(
+                    response.into_body().trailers().await.unwrap().unwrap()["x-result"],
+                    "final"
+                );
+            },
+        )
+        .await;
+    };
+    join(server, client).await;
+}
+
+#[tokio::test]
+async fn discarding_terminal_informational_headers_wakes_the_response_waiter() {
+    use futures::FutureExt as _;
+    use tokio::sync::oneshot;
+
+    let (io, mut peer) = mock::new();
+    let (parked, wait_for_parked) = oneshot::channel();
+    let (failed, wait_for_failure) = oneshot::channel();
+    let server = async move {
+        peer.assert_client_handshake().await;
+        for id in [1, 3] {
+            peer.recv_frame(
+                frames::headers(id)
+                    .request("GET", "https://example.com/")
+                    .eos(),
+            )
+            .await;
+        }
+        wait_for_parked.await.unwrap();
+        peer.send_frame(frames::headers(1).response(StatusCode::EARLY_HINTS).eos())
+            .await;
+        peer.send_frame(frames::headers(3).response(StatusCode::OK))
+            .await;
+        wait_for_failure.await.unwrap();
+        peer.send_frame(frames::data(3, &b"sibling"[..]).eos())
+            .await;
+    };
+    let client = async move {
+        let (mut client, connection) = client::Builder::new()
+            .discard_informational_responses(true)
+            .handshake::<_, Bytes>(io)
+            .await
+            .unwrap();
+        let request = || Request::get("https://example.com/").body(()).unwrap();
+        let (first, _) = client.send_request(request(), true).unwrap();
+        let (sibling, _) = client.send_request(request(), true).unwrap();
+        join(
+            async {
+                connection.await.unwrap();
+            },
+            async move {
+                let mut first = first.wakened();
+                assert!((&mut first).now_or_never().is_none());
+                parked.send(()).unwrap();
+                // This head follows stream 1's HEADERS on the same socket.
+                let sibling = sibling.await.unwrap();
+                assert_eq!(sibling.status(), StatusCode::OK);
+                let error = first
+                    .now_or_never()
+                    .expect("parked response lost its wake")
+                    .unwrap_err();
+                assert!(error.is_reset() && error.is_library());
+                assert_eq!(error.reason(), Some(h2::Reason::PROTOCOL_ERROR));
+                failed.send(()).unwrap();
+                let mut body = sibling.into_body();
+                assert_eq!(body.data().await.unwrap().unwrap(), &b"sibling"[..]);
+                assert!(body.data().await.is_none());
+            },
+        )
+        .await;
+    };
+    join(server, client).await;
+}
+
+#[tokio::test]
+async fn submission_slot_follows_stream_handles_and_reset_retirement() {
+    use std::sync::Arc;
+    use tokio::sync::{oneshot, Semaphore};
+
+    let (io, mut peer) = mock::new();
+    let (released, release) = oneshot::channel();
+    let server = async move {
+        peer.assert_client_handshake().await;
+        for id in [1, 3] {
+            peer.recv_frame(
+                frames::headers(id)
+                    .request("GET", "https://example.com/")
+                    .eos(),
+            )
+            .await;
+        }
+        peer.send_frame(frames::headers(1).response(StatusCode::OK))
+            .await;
+        peer.recv_frame(frames::reset(1).cancel()).await;
+        peer.send_frame(frames::headers(3).response(StatusCode::OK).eos())
+            .await;
+        release.await.unwrap();
+    };
+    let client = async move {
+        let (mut client, connection) = client::handshake(io).await.unwrap();
+        let semaphore = Arc::new(Semaphore::new(2));
+        let request_slots = semaphore.clone();
+        let request = move |uri| {
+            Request::get(uri)
+                .version(http::Version::HTTP_2)
+                .extension(client::SubmissionSlot(Arc::new(
+                    request_slots.clone().try_acquire_owned().unwrap(),
+                )))
+                .body(())
+                .unwrap()
+        };
+
+        let (first, tx) = client
+            .send_request(request("https://example.com/"), true)
+            .unwrap();
+        let (sibling, sibling_tx) = client
+            .send_request(request("https://example.com/"), true)
+            .unwrap();
+        assert_eq!(semaphore.available_permits(), 0);
+
+        join(
+            async {
+                connection.await.unwrap();
+            },
+            async move {
+                let response = first.await.unwrap();
+                drop(tx);
+                assert_eq!(semaphore.available_permits(), 0);
+                drop(response);
+                let response = sibling.await.unwrap();
+                assert_eq!(
+                    semaphore.available_permits(),
+                    1,
+                    "a reset tombstone holds no slot"
+                );
+                drop((sibling_tx, response));
+                assert_eq!(semaphore.available_permits(), 2);
+                let refused = client.send_request(request("/"), true);
+                assert!(refused.is_err());
+                assert_eq!(semaphore.available_permits(), 2);
+                released.send(()).unwrap();
+                drop(client);
+            },
+        )
+        .await;
+    };
+    join(server, client).await;
+}

@@ -317,6 +317,11 @@ impl Counts {
             }
         }
 
+        // A reset tombstone may outlive the drained stream and its handles.
+        if stream.is_closed() && stream.ref_count == 0 {
+            stream.submission_slot = None;
+        }
+
         // Release the stream if it requires releasing
         if stream.is_released() {
             stream.remove();
@@ -372,6 +377,8 @@ mod tests {
 
     fn counts_config() -> Config {
         Config {
+            received_go_away: None,
+            discard_informational_responses: false,
             initial_max_send_streams: 0,
             local_max_buffer_size: 0,
             local_next_stream_id: 2.into(),

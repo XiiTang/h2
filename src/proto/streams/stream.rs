@@ -18,6 +18,7 @@ use std::time::Instant;
 /// (such as an accept queue), this is **not** tracked by a reference count.
 /// Thus, `ref_count` can be zero and the stream still has to be kept around.
 pub(super) struct Stream {
+    pub submission_slot: Option<crate::client::SubmissionSlot>,
     /// The h2 stream identifier
     pub id: StreamId,
 
@@ -168,6 +169,7 @@ impl Stream {
             id,
             state: State::default(),
             ref_count: 0,
+            submission_slot: None,
             is_counted: false,
 
             // ===== Fields related to sending =====

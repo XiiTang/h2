@@ -78,6 +78,7 @@ struct DynConnection<'a, B: Buf = Bytes> {
 
 #[derive(Debug, Clone)]
 pub(crate) struct Config {
+    pub received_go_away: Option<crate::GoAwayCapture>,
     pub next_stream_id: StreamId,
     pub initial_max_send_streams: usize,
     pub max_send_buffer_size: usize,
@@ -87,6 +88,7 @@ pub(crate) struct Config {
     pub local_error_reset_streams_max: Option<usize>,
     pub settings: frame::Settings,
     pub data_frame_budget: DataFrameBudget,
+    pub discard_informational_responses: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -138,6 +140,7 @@ where
                 .max_concurrent_streams()
                 .map(|max| max as usize);
             streams::Config {
+                received_go_away: config.received_go_away.clone(),
                 initial_max_send_streams: config.initial_max_send_streams,
                 local_max_buffer_size: config.max_send_buffer_size,
                 local_next_stream_id: config.next_stream_id,
@@ -160,6 +163,7 @@ where
                 remote_max_initiated,
                 local_max_error_reset_streams: config.local_error_reset_streams_max,
                 data_frame_budget: config.data_frame_budget,
+                discard_informational_responses: config.discard_informational_responses,
             }
         }
         let streams = Streams::new(streams_config(&config));
@@ -260,23 +264,16 @@ where
     }
 
     fn take_error(&mut self, ours: Reason, initiator: Initiator) -> Result<(), Error> {
-        let (debug_data, theirs) = self
-            .inner
-            .error
-            .take()
-            .as_ref()
-            .map_or((Bytes::new(), Reason::NO_ERROR), |frame| {
-                (frame.debug_data().clone(), frame.reason())
-            });
-
-        match (ours, theirs) {
-            (Reason::NO_ERROR, Reason::NO_ERROR) => Ok(()),
-            (ours, Reason::NO_ERROR) => Err(Error::GoAway(Bytes::new(), ours, initiator)),
+        match self.inner.error.take() {
             // If both sides reported an error, give their
             // error back to th user. We assume our error
             // was a consequence of their error, and less
             // important.
-            (_, theirs) => Err(Error::remote_go_away(debug_data, theirs)),
+            Some(theirs) if theirs.reason() != Reason::NO_ERROR => {
+                Err(Error::remote_go_away(&theirs))
+            }
+            _ if ours == Reason::NO_ERROR => Ok(()),
+            _ => Err(Error::GoAway(Bytes::new(), ours, initiator, None)),
         }
     }
 
@@ -288,10 +285,7 @@ where
 
         // A later transport error should not hide the peer's shutdown reason
         // once all streams have finished or been rejected by its GOAWAY.
-        Some(Error::remote_go_away(
-            frame.debug_data().clone(),
-            frame.reason(),
-        ))
+        Some(Error::remote_go_away(frame))
     }
 
     /// Closes the connection by transitioning to a GOAWAY state
@@ -511,9 +505,14 @@ where
             // Attempting to read a frame resulted in a connection level
             // error. This is handled by setting a GOAWAY frame followed by
             // terminating the connection.
-            Err(Error::GoAway(debug_data, reason, initiator)) => {
+            Err(Error::GoAway(debug_data, reason, initiator, _)) => {
                 self.handle_go_away(reason, debug_data, initiator);
                 Ok(())
+            }
+            // The streams turn an oversized header block into its stream's
+            // reset; one reaching here is the same library reset.
+            Err(Error::HeaderListTooLarge(id)) => {
+                self.handle_poll2_result(Err(Error::library_reset(id, Reason::PROTOCOL_ERROR)))
             }
             // Attempting to read a frame resulted in a stream level error.
             // Locally detected stream errors are reported to the peer with
@@ -539,9 +538,10 @@ where
             // active streams must be reset.
             //
             // TODO: Are I/O errors recoverable?
-            Err(Error::Io(kind, inner)) => {
+            Err(Error::Io(error)) => {
+                let kind = error.kind();
                 tracing::debug!(error = ?kind, "Connection::poll; IO error");
-                let e = Error::Io(kind, inner);
+                let e = Error::Io(error);
 
                 // Reset all active streams
                 self.streams.handle_error(e.clone());
@@ -569,7 +569,7 @@ where
     }
 
     fn handle_go_away(&mut self, reason: Reason, debug_data: Bytes, initiator: Initiator) {
-        let e = Error::GoAway(debug_data.clone(), reason, initiator);
+        let e = Error::GoAway(debug_data.clone(), reason, initiator, None);
         tracing::debug!(error = ?e, "Connection::poll; connection error");
 
         // We may have already sent a GOAWAY for this error,

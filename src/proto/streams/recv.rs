@@ -54,6 +54,8 @@ pub(super) struct Recv {
     /// If push promises are allowed to be received.
     is_push_enabled: bool,
 
+    discard_informational_responses: bool,
+
     /// If extended connect protocol is enabled.
     is_extended_connect_protocol_enabled: bool,
 }
@@ -114,6 +116,7 @@ impl Recv {
             reset_duration: config.local_reset_duration,
             buffer: Buffer::new(),
             is_push_enabled: config.local_push_enabled,
+            discard_informational_responses: config.discard_informational_responses,
             is_extended_connect_protocol_enabled: config.extended_connect_protocol_enabled,
         }
     }
@@ -240,10 +243,15 @@ impl Recv {
                  recv_headers: frame is over size; stream={:?}",
                 stream.id
             );
-            return Err(RecvHeaderBlockError::Oversize);
+            return if counts.peer().is_server() {
+                Err(RecvHeaderBlockError::Oversize)
+            } else {
+                Err(over_size(&frame, stream.id).into())
+            };
         }
 
         let stream_id = frame.stream_id();
+        let end_stream = frame.is_end_stream();
         let (pseudo, fields) = frame.into_parts();
 
         if pseudo.protocol.is_some()
@@ -277,7 +285,7 @@ impl Recv {
                 // corresponding headers frame pushed to `stream.pending_recv`.
                 self.pending_accept.push(stream);
             }
-        } else {
+        } else if !self.discard_informational_responses {
             // This is an informational response (1xx status code)
             // Convert to response and store it for polling
             let message = counts
@@ -291,6 +299,10 @@ impl Recv {
             stream
                 .pending_recv
                 .push_back(&mut self.buffer, Event::InformationalHeaders(message));
+            stream.notify_recv();
+        } else if end_stream {
+            // recv_open closed the receive side. Let poll_response report
+            // the missing final head even though there is no queued event.
             stream.notify_recv();
         }
 
@@ -357,7 +369,10 @@ impl Recv {
             match stream.pending_recv.pop_front(&mut self.buffer) {
                 Some(Event::Headers(Client(response))) => return Poll::Ready(Ok(response)),
                 Some(Event::InformationalHeaders(_)) => {
-                    tracing::trace!("Skipping informational response in poll_response - should be consumed via poll_informational; stream_id={:?}", stream.id);
+                    tracing::trace!(
+                        "Skipping informational response in poll_response - should be consumed via poll_informational; stream_id={:?}",
+                        stream.id
+                    );
                     continue;
                 }
                 Some(_) => panic!("poll_response called after response returned"),
@@ -430,6 +445,18 @@ impl Recv {
         if stream.ensure_content_length_zero().is_err() {
             proto_err!(stream: "recv_trailers: content-length is not zero; stream={:?};",  stream.id);
             return Err(Error::library_reset(stream.id, Reason::PROTOCOL_ERROR));
+        }
+
+        if frame.is_over_size() {
+            // The decoder stopped keeping fields at SETTINGS_MAX_HEADER_LIST_SIZE,
+            // so these trailers are incomplete. Fail the stream as `recv_headers`
+            // fails an oversized initial block once its response can no longer
+            // be a 431.
+            tracing::debug!(
+                "stream error PROTOCOL_ERROR -- recv_trailers: frame is over size; stream={:?}",
+                stream.id
+            );
+            return Err(over_size(&frame, stream.id));
         }
 
         let trailers = frame.into_fields();
@@ -975,8 +1002,8 @@ impl Recv {
         self.max_stream_id = last_processed_id;
     }
 
-    pub fn recv_eof(&mut self, stream: &mut Stream) {
-        stream.state.recv_eof();
+    pub fn recv_eof(&mut self, stream: &mut Stream, kind: io::ErrorKind) {
+        stream.state.recv_eof(kind);
         stream.notify_send();
         stream.notify_recv();
         stream.notify_push();
@@ -1314,6 +1341,7 @@ mod tests {
         const FRAME_COUNT: usize = (u32::MAX as usize / FRAME_LEN) + 1;
 
         let config = Config {
+            received_go_away: None,
             initial_max_send_streams: 0,
             local_max_buffer_size: 0,
             local_next_stream_id: 2.into(),
@@ -1326,6 +1354,7 @@ mod tests {
             remote_max_initiated: None,
             local_max_error_reset_streams: None,
             data_frame_budget: DataFrameBudget::Configured(DEFAULT_DATA_FRAME_BUDGET),
+            discard_informational_responses: false,
         };
         let mut recv = Recv::new(peer::Dyn::Server, &config);
         let mut store = Store::new();
@@ -1353,6 +1382,8 @@ mod tests {
         assert!(stream.pending_recv.is_empty());
         assert_eq!(stream.in_flight_recv_data, 0);
         assert_eq!(recv.in_flight_data, 0);
+        stream.unlink();
+        stream.remove();
     }
 }
 
@@ -1361,6 +1392,17 @@ mod tests {
 impl Open {
     pub fn is_push_promise(&self) -> bool {
         matches!(*self, Self::PushPromise)
+    }
+}
+
+/// The stream error for a received header block that is over size: the one
+/// place a block over SETTINGS_MAX_HEADER_LIST_SIZE is named as such. A block
+/// over size only because its field map is full stays a plain library reset.
+fn over_size(frame: &frame::Headers, stream_id: StreamId) -> Error {
+    if frame.is_over_header_list_size() {
+        Error::header_list_too_large(stream_id)
+    } else {
+        Error::library_reset(stream_id, Reason::PROTOCOL_ERROR)
     }
 }
 

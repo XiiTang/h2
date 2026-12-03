@@ -312,15 +312,19 @@ impl State {
         }
     }
 
-    pub fn recv_eof(&mut self) {
+    pub fn recv_eof(&mut self, kind: io::ErrorKind) {
         let recv_end_stream = self.is_recv_end_stream();
         match self.inner {
             Closed(..) => {}
             ref state => {
                 tracing::trace!("recv_eof; state={:?}", state);
                 let error = io::Error::new(
-                    io::ErrorKind::BrokenPipe,
-                    "stream closed because of a broken pipe",
+                    kind,
+                    if kind == io::ErrorKind::UnexpectedEof {
+                        "stream input ended"
+                    } else {
+                        "stream closed because of a broken pipe"
+                    },
                 )
                 .into();
                 self.inner = Closed(if recv_end_stream {
@@ -351,6 +355,14 @@ impl State {
     /// Set the stream state to reset locally.
     pub fn set_reset(&mut self, stream_id: StreamId, reason: Reason, initiator: Initiator) {
         self.inner = Closed(Cause::Error(Error::Reset(stream_id, reason, initiator)));
+    }
+
+    /// Keep a received header block over the header list size as the end of
+    /// a stream just reset for it.
+    pub fn set_header_list_too_large(&mut self) {
+        if let Closed(Cause::Error(Error::Reset(stream_id, _, Initiator::Library))) = self.inner {
+            self.inner = Closed(Cause::Error(Error::HeaderListTooLarge(stream_id)));
+        }
     }
 
     /// Set the stream state to a scheduled reset.
@@ -473,9 +485,13 @@ impl State {
         match self.inner {
             Closed(Cause::Error(Error::Reset(_, reason, _)))
             | Closed(Cause::ErrorAfterEndStream(Error::Reset(_, reason, _)))
-            | Closed(Cause::Error(Error::GoAway(_, reason, _)))
-            | Closed(Cause::ErrorAfterEndStream(Error::GoAway(_, reason, _)))
             | Closed(Cause::ScheduledLibraryReset(reason)) => Ok(Some(reason)),
+            Closed(Cause::Error(Error::HeaderListTooLarge(_)))
+            | Closed(Cause::ErrorAfterEndStream(Error::HeaderListTooLarge(_))) => {
+                Ok(Some(Reason::PROTOCOL_ERROR))
+            }
+            // A GOAWAY, like any other end, is returned whole, so a received
+            // frame keeps its last stream id and debug data.
             Closed(Cause::Error(ref e) | Cause::ErrorAfterEndStream(ref e)) => {
                 Err(e.clone().into())
             }
@@ -560,10 +576,67 @@ mod tests {
     fn recv_eof_preserves_received_end_stream() {
         let mut state = half_closed_remote();
 
-        state.recv_eof();
+        state.recv_eof(io::ErrorKind::UnexpectedEof);
 
         assert!(state.is_recv_end_stream());
         assert_eq!(state.ensure_recv_open().unwrap(), false);
         assert!(state.ensure_reason(PollReset::Streaming).is_err());
+    }
+
+    #[test]
+    fn ensure_reason_returns_a_received_go_away_whole() {
+        let go_away = frame::GoAway::with_debug_data(
+            StreamId::from(1),
+            Reason::ENHANCE_YOUR_CALM,
+            bytes::Bytes::from_static(b"\x00\xffdebug"),
+        );
+        let mut state = State::default();
+        state.send_open(false).unwrap();
+        state.handle_error(&proto::Error::remote_go_away(&go_away));
+
+        let err = state.ensure_reason(PollReset::Streaming).unwrap_err();
+        assert!(err.is_go_away() && err.is_remote(), "{:?}", err);
+        assert_eq!(err.reason(), Some(Reason::ENHANCE_YOUR_CALM));
+        assert_eq!(err.last_stream_id().map(u32::from), Some(1));
+        assert_eq!(
+            err.debug_data().map(|data| &data[..]),
+            Some(&b"\x00\xffdebug"[..])
+        );
+    }
+    #[test]
+    fn ensure_reason_keeps_header_limit_and_reset_reasons() {
+        for (cause, expected) in [
+            (
+                Cause::Error(Error::HeaderListTooLarge(StreamId::from(1))),
+                Reason::PROTOCOL_ERROR,
+            ),
+            (
+                Cause::ErrorAfterEndStream(Error::HeaderListTooLarge(StreamId::from(1))),
+                Reason::PROTOCOL_ERROR,
+            ),
+            (
+                Cause::Error(Error::library_reset(StreamId::from(1), Reason::CANCEL)),
+                Reason::CANCEL,
+            ),
+            (
+                Cause::ErrorAfterEndStream(Error::library_reset(
+                    StreamId::from(1),
+                    Reason::REFUSED_STREAM,
+                )),
+                Reason::REFUSED_STREAM,
+            ),
+            (
+                Cause::ScheduledLibraryReset(Reason::ENHANCE_YOUR_CALM),
+                Reason::ENHANCE_YOUR_CALM,
+            ),
+        ] {
+            let state = State {
+                inner: Closed(cause),
+            };
+            assert_eq!(
+                state.ensure_reason(PollReset::Streaming).unwrap(),
+                Some(expected)
+            );
+        }
     }
 }

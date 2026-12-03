@@ -269,6 +269,13 @@ pub struct PushPromises {
     inner: proto::OpaqueStreamRef,
 }
 
+/// An owned submission slot retained by an accepted client stream until
+/// its send queue has drained or been discarded and its handles have dropped.
+///
+/// Insert it in the HTTP request extensions before submitting a request.
+#[derive(Clone, Debug)]
+pub struct SubmissionSlot(pub std::sync::Arc<tokio::sync::OwnedSemaphorePermit>);
+
 /// Builds client connections with custom configuration values.
 ///
 /// Methods can be chained in order to set the configuration values.
@@ -307,6 +314,8 @@ pub struct PushPromises {
 /// ```
 #[derive(Clone, Debug)]
 pub struct Builder {
+    discard_informational_responses: bool,
+    received_go_away: Option<crate::GoAwayCapture>,
     /// Time to keep locally reset streams around before reaping.
     reset_stream_duration: Duration,
 
@@ -631,6 +640,27 @@ where
 // ===== impl Builder =====
 
 impl Builder {
+    /// Discards validated informational responses before queueing them.
+    ///
+    /// By default, informational responses are available to
+    /// [`ResponseFuture::poll_informational`].
+    pub fn discard_informational_responses(&mut self, discard: bool) -> &mut Self {
+        self.discard_informational_responses = discard;
+        self
+    }
+
+    /// Retain the first accepted peer GOAWAY independently of connection errors.
+    ///
+    /// Panics if a capture has already been configured on this builder.
+    pub fn received_go_away(&mut self, capture: crate::GoAwayCapture) -> &mut Self {
+        assert!(
+            self.received_go_away.is_none(),
+            "configure GOAWAY capture once"
+        );
+        self.received_go_away = Some(capture);
+        self
+    }
+
     /// Returns a new client builder instance initialized with default
     /// configuration values.
     ///
@@ -659,6 +689,7 @@ impl Builder {
     /// ```
     pub fn new() -> Builder {
         Builder {
+            received_go_away: None,
             max_send_buffer_size: proto::DEFAULT_MAX_SEND_BUFFER_SIZE,
             reset_stream_duration: Duration::from_secs(proto::DEFAULT_RESET_STREAM_SECS),
             reset_stream_max: None,
@@ -669,6 +700,7 @@ impl Builder {
             stream_id: 1.into(),
             local_max_error_reset_streams: Some(proto::DEFAULT_LOCAL_RESET_COUNT_MAX),
             data_frame_budget: proto::DataFrameBudget::Auto,
+            discard_informational_responses: false,
         }
     }
 
@@ -1363,6 +1395,7 @@ where
         let inner = proto::Connection::new(
             codec,
             proto::Config {
+                received_go_away: builder.received_go_away.clone(),
                 next_stream_id: builder.stream_id,
                 initial_max_send_streams: builder.initial_max_send_streams,
                 max_send_buffer_size: builder.max_send_buffer_size,
@@ -1370,6 +1403,7 @@ where
                 reset_stream_max: builder.reset_stream_max,
                 remote_reset_stream_max: builder.pending_accept_reset_stream_max,
                 local_error_reset_streams_max: builder.local_max_error_reset_streams,
+                discard_informational_responses: builder.discard_informational_responses,
                 settings: builder.settings,
                 data_frame_budget: builder.data_frame_budget,
             },
