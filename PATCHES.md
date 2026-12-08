@@ -6,11 +6,42 @@ fixture retains its explicit Store teardown. Upstream's idle GOAWAY arbitration
 selects the received frame with its original last stream id, reason and debug
 data. Live streams retain the release's I/O outcome selection.
 
+## Upstream fixes carried until the next release
+
+Both are merged on upstream master after v0.4.21 and retire when a release
+carries them.
+
+- Upstream commit 025dae27c ("preserve header size and validation size
+  across CONTINUATION frames"): `HeaderBlock::load` keeps one `DecodeState`
+  across a block's fragments. Its decoded size counts every field, including
+  fields discarded once the block is over the limit, so the four-times abuse
+  bound ends the connection with ENHANCE_YOUR_CALM even when no fragment alone
+  crosses it. Pseudo-header order and malformed fields are judged across the
+  whole block. The cherry-pick keeps this fork's header-list rule below: the
+  block is marked over the header list size only when the decoded size
+  exceeds the limit (upstream marks it at the limit), and the separate
+  `is_over_header_list_size` flag still tells a list over the limit from a
+  full field map. Regressions: upstream's `decoded_size_includes_all_fragments`
+  unit test, and `abusive_headers_across_continuation_send_goaway`
+  (tests/h2-tests/tests/server.rs), where a block over a 64-byte limit after
+  its pseudo-headers reaches 314 decoded bytes over two CONTINUATION frames of
+  95 bytes each. At `2b923f1` that block was refused as a stream error and
+  the connection stayed open.
+- Upstream commit 8d9fbb8d4 ("ignore small data frames from the budget when
+  reset"): small non-empty DATA discarded on a locally reset or released
+  stream is no longer charged to the connection's small-frame budget. Empty
+  frames and large frames are still counted, final frames stay exempt, and the
+  discarded bytes still return connection flow-control capacity. The
+  cherry-pick applies without change on this fork; the deferred stream reset
+  after a receive error is untouched. Regression: upstream's test in
+  tests/h2-tests/tests/stream_states.rs.
+
 ## Oversized header blocks: trailers fail the stream, the error names the limit (Boundless #359)
 
 `HeaderBlock::load` stops keeping fields once a block reaches the local
 SETTINGS_MAX_HEADER_LIST_SIZE and marks the frame oversize
-(src/frame/headers.rs:882-906 at 7b547e0). `Recv::recv_headers` refuses an
+(src/frame/headers.rs:882-906 at 7b547e0; since the CONTINUATION fix above,
+the mark lives in `DecodeState`). `Recv::recv_headers` refuses an
 oversized initial block (src/proto/streams/recv.rs:213-240): a server answers
 431 when it still can, and otherwise the stream is reset with a library
 PROTOCOL_ERROR, which the application sees as that stream's error.
