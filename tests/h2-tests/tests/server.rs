@@ -1194,6 +1194,62 @@ async fn abusive_headers_send_goaway() {
 }
 
 #[tokio::test]
+async fn abusive_headers_across_continuation_send_goaway() {
+    // Each fragment alone stays under four times the 64-byte list limit, and
+    // the block is already over the limit after its pseudo-headers, so later
+    // fields are discarded. The abuse bound still counts every decoded field
+    // across HEADERS and CONTINUATION.
+    h2_support::trace_init!();
+    let (io, mut client) = mock::new();
+
+    fn literal(name: &[u8], value_len: usize) -> Vec<u8> {
+        let mut out = vec![0, name.len() as u8];
+        out.extend_from_slice(name);
+        out.push(value_len as u8);
+        out.resize(out.len() + value_len, b'a');
+        out
+    }
+
+    fn frame(kind: u8, flags: u8, payload: &[u8]) -> Vec<u8> {
+        let len = payload.len();
+        let mut out = vec![(len >> 16) as u8, (len >> 8) as u8, len as u8, kind, flags];
+        out.extend_from_slice(&[0, 0, 0, 1]);
+        out.extend_from_slice(payload);
+        out
+    }
+
+    let client = async move {
+        let settings = client.assert_server_handshake().await;
+        assert_frame_eq(settings, frames::settings().max_header_list_size(64));
+        // :method GET, :scheme https, :path / (124 decoded bytes).
+        client.send_bytes(&frame(1, 0x1, &[0x82, 0x87, 0x84])).await;
+        // 95 decoded bytes each: 219 after the first, 314 after the second.
+        client.send_bytes(&frame(9, 0, &literal(b"x-a", 60))).await;
+        client
+            .send_bytes(&frame(9, 0x4, &literal(b"x-b", 60)))
+            .await;
+        client
+            .recv_frame(frames::go_away(0).calm().data("header_list_way_too_large"))
+            .await;
+    };
+
+    let srv = async move {
+        let mut srv = server::Builder::new()
+            .max_header_list_size(64)
+            .handshake::<_, Bytes>(io)
+            .await
+            .expect("handshake");
+
+        let err = srv.next().await.unwrap().expect_err("server");
+        assert!(err.is_go_away());
+        assert!(err.is_library());
+        assert_eq!(err.reason(), Some(Reason::ENHANCE_YOUR_CALM));
+    };
+
+    join(client, srv).await;
+}
+
+#[tokio::test]
 async fn too_many_continuation_frames_sends_goaway() {
     h2_support::trace_init!();
     let (io, mut client) = mock::new();
