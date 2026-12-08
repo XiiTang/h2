@@ -36,6 +36,19 @@ carries them.
   after a receive error is untouched. Regression: upstream's test in
   tests/h2-tests/tests/stream_states.rs.
 
+Boundless relies on both through hyper's HTTP/2 client. The HTTP Tool client
+sets its header list limit (src/host/http.rs:274) and answers a block over it
+`limit_exceeded{response_metadata_bytes}` (src/host/http.rs:1308-1316); the
+gRPC driver sets the same limit from its metadata maximum
+(src/protocols/grpc/endpoints.rs:764-781). With the CONTINUATION fix a
+response block whose discarded fields cross four times that limit ends the
+connection instead of reaching those paths as one stream's refusal. With the
+small-DATA fix a peer's small DATA on a request Boundless cancelled no longer
+spends the budget whose exhaustion ends the connection its sibling requests
+share. Boundless regressions (src/host/http_retry_tests.rs):
+`h2_header_abuse_across_continuation_ends_the_connection` (line 784) and
+`h2_small_data_on_a_cancelled_stream_leaves_the_sibling` (line 849).
+
 ## Oversized header blocks: trailers fail the stream, the error names the limit (Boundless #359)
 
 `HeaderBlock::load` stops keeping fields once a block reaches the local
